@@ -4,20 +4,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use gpui_kit::prelude::*;
+use gpui_kit::*;
 use gpui_kit::{
     base::async_util::{Sender, unbounded},
     component::{
         Disableable as _, TitleBar,
-        progress::Progress,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputState},
         label::Label,
+        progress::Progress,
         v_flex,
     },
 };
-use gpui_kit::prelude::*;
-use gpui_kit::*;
 use s3::{Bucket, creds::Credentials, region::Region};
 
 actions!(ezdownload, [Quit]);
@@ -140,9 +140,14 @@ impl Conn {
             region: "us-east-1".to_string(),
             endpoint,
         };
-        let credentials =
-            Credentials::new(Some(&self.access_key), Some(&self.secret_key), None, None, None)
-                .map_err(|e| format!("credentials: {e}"))?;
+        let credentials = Credentials::new(
+            Some(&self.access_key),
+            Some(&self.secret_key),
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("credentials: {e}"))?;
         let bucket = Bucket::new(name, region, credentials)
             .map(|b| b.with_path_style())
             .map_err(|e| format!("bucket: {e}"))?;
@@ -178,7 +183,9 @@ fn download_key(
 ) -> Result<PathBuf, String> {
     let bucket = conn.bucket()?;
     let name = conn.bucket_name()?;
-    let path = resolve_dest_dir(dest_dir)?.join(name).join(key.trim_start_matches('/'));
+    let path = resolve_dest_dir(dest_dir)?
+        .join(name)
+        .join(key.trim_start_matches('/'));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -203,7 +210,11 @@ fn download_path(conn: &Conn, dest_dir: &str, tx: Sender<(u64, u64)>) -> Result<
     let key = conn.prefix();
 
     // Файл?
-    if !key.is_empty() && bucket.object_exists_blocking(&key).map_err(|e| format!("head: {e}"))? {
+    if !key.is_empty()
+        && bucket
+            .object_exists_blocking(&key)
+            .map_err(|e| format!("head: {e}"))?
+    {
         // Размер для прогресса берём из list (head-запрос размер не отдаёт в этом API)
         let total = bucket
             .list_blocking(key.clone(), None)
@@ -237,7 +248,10 @@ fn download_path(conn: &Conn, dest_dir: &str, tx: Sender<(u64, u64)>) -> Result<
         })
         .collect();
     if objects.is_empty() {
-        return Err(format!("path «{}»: ни файл, ни непустая директория", conn.path));
+        return Err(format!(
+            "path «{}»: ни файл, ни непустая директория",
+            conn.path
+        ));
     }
 
     let dest_base = resolve_dest_dir(dest_dir)?.join(name);
@@ -273,10 +287,8 @@ fn download_path(conn: &Conn, dest_dir: &str, tx: Sender<(u64, u64)>) -> Result<
 }
 
 fn expand_tilde(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix('~') {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}{}", rest.trim_start_matches('/'));
-        }
+    if let (Some(rest), Ok(home)) = (s.strip_prefix('~'), std::env::var("HOME")) {
+        return format!("{home}{}", rest.trim_start_matches('/'));
     }
     s.to_string()
 }
@@ -396,30 +408,35 @@ impl Render for EzDownloadView {
         let busy = self.busy;
 
         // Обзор: нативный диалог выбора каталога, результат в поле «Сохранить в»
-        let browse_button = Button::new("browse")
-            .label("…")
-            .on_click(cx.listener(|_, _, _, cx| {
-                let weak = cx.entity().downgrade();
-                cx.spawn(async move |_this, cx| {
-                    if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
-                        let path = folder.path().display().to_string();
-                        weak.update_in(cx, |view, window, cx| {
-                            view.dest_dir.update(cx, |input, cx| {
-                                input.set_value(path.clone(), window, cx);
-                            });
-                            cx.notify();
-                        })
-                        .ok();
-                    }
-                })
-                .detach();
-            }));
+        let browse_button =
+            Button::new("browse")
+                .label("…")
+                .on_click(cx.listener(|_, _, _, cx| {
+                    let weak = cx.entity().downgrade();
+                    cx.spawn(async move |_this, cx| {
+                        if let Some(folder) = rfd::AsyncFileDialog::new().pick_folder().await {
+                            let path = folder.path().display().to_string();
+                            weak.update_in(cx, |view, window, cx| {
+                                view.dest_dir.update(cx, |input, cx| {
+                                    input.set_value(path.clone(), window, cx);
+                                });
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+                }));
 
         // Скачать путь из поля Path: файл — как файл, директория — всё в zip-архиве.
         // Скачать путь из поля Path: файл — как файл, директория — всё в zip-архиве.
         let download_button = Button::new("download")
             .primary()
-            .label(if busy { "Скачиваю..." } else { "Скачать" })
+            .label(if busy {
+                "Скачиваю..."
+            } else {
+                "Скачать"
+            })
             .loading(busy)
             .disabled(busy)
             .on_click(cx.listener(|this, _, _, cx| {

@@ -8,12 +8,9 @@
 use s3::{Bucket, BucketConfiguration, creds::Credentials, region::Region};
 
 fn main() {
-    let endpoint =
-        std::env::var("EZ_ENDPOINT").unwrap_or_else(|_| "http://localhost:9111".into());
-    let access_key =
-        std::env::var("EZ_ACCESS_KEY").unwrap_or_else(|_| "rustfsadmin".into());
-    let secret_key =
-        std::env::var("EZ_SECRET_KEY").unwrap_or_else(|_| "rustfsadmin".into());
+    let endpoint = std::env::var("EZ_ENDPOINT").unwrap_or_else(|_| "http://localhost:9111".into());
+    let access_key = std::env::var("EZ_ACCESS_KEY").unwrap_or_else(|_| "rustfsadmin".into());
+    let secret_key = std::env::var("EZ_SECRET_KEY").unwrap_or_else(|_| "rustfsadmin".into());
     let bucket_name = std::env::var("EZ_BUCKET").unwrap_or_else(|_| "test".into());
 
     let region = Region::Custom {
