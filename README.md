@@ -4,39 +4,26 @@
 
 ## Установка
 
-Готовые бинарники для Linux (x86_64), macOS (arm64) и Windows (x86_64) публикуются на [странице Releases](https://github.com/zeslava/ezdownload/releases).
-
-### Linux (x86_64)
+### Быстрая установка (Linux и macOS Apple Silicon)
 
 ```bash
-TARGET=x86_64-unknown-linux-gnu
-curl -sSL "https://github.com/zeslava/ezdownload/releases/latest/download/ezdownload-${TARGET}.tar.gz" | tar -xz
-install -m 755 "ezdownload-${TARGET}/ezdownload" "$HOME/.local/bin/ezdownload"
+curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/zeslava/ezdownload/main/install.sh | sh
 ```
 
-### macOS (Apple Silicon)
+Скрипт автоматически определяет ОС и архитектуру, скачивает последний релиз, проверяет контрольную сумму и по умолчанию устанавливает бинарник в `~/.local/bin` (без `sudo`). Переопределить путь установки можно переменной `INSTALL_DIR`:
 
 ```bash
-TARGET=aarch64-apple-darwin
-curl -sSL "https://github.com/zeslava/ezdownload/releases/latest/download/ezdownload-${TARGET}.tar.gz" | tar -xz
-install -m 755 "ezdownload-${TARGET}/ezdownload" "$HOME/.local/bin/ezdownload"
+curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/zeslava/ezdownload/main/install.sh \
+  | INSTALL_DIR=/usr/local/bin sh
 ```
 
-### Windows (x86_64)
+### Быстрая установка (Windows)
 
 ```powershell
-Invoke-WebRequest "https://github.com/zeslava/ezdownload/releases/latest/download/ezdownload-x86_64-pc-windows-msvc.zip" -OutFile ezdownload.zip
-Expand-Archive ezdownload.zip -Force
+irm https://raw.githubusercontent.com/zeslava/ezdownload/main/install.ps1 | iex
 ```
 
-### Проверка контрольной суммы
-
-```bash
-curl -sSL -O "https://github.com/zeslava/ezdownload/releases/latest/download/ezdownload-${TARGET}.tar.gz.sha256"
-shasum -a 256 -c "ezdownload-${TARGET}.tar.gz.sha256"
-```
-
-Старые релизы остаются на странице Releases как история, но ассеты у них удаляются — используйте `latest/download/...`.
+Скрипт скачивает последний релиз, проверяет контрольную сумму, устанавливает бинарник в `%LOCALAPPDATA%\Programs\ezdownload` и добавляет его в PATH пользователя. Путь можно переопределить переменной `$env:INSTALL_DIR`.
 
 ### Из исходников
 
@@ -44,3 +31,5 @@ shasum -a 256 -c "ezdownload-${TARGET}.tar.gz.sha256"
 cargo build --release
 # бинарник: ./target/release/ezdownload
 ```
+
+Старые релизы остаются на странице [Releases](https://github.com/zeslava/ezdownload/releases) как история, но ассеты у них удаляются — при ручном скачивании используйте `latest/download/...`.
