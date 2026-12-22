@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputState},
         label::Label,
+        menu::{DropdownMenu as _, PopupMenuItem},
         progress::Progress,
         v_flex,
     },
@@ -171,7 +172,29 @@ fn resolve_dest_dir(dest_dir: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Скачать один объект как файл в <dest>/<bucket>/<key>.
+/// Каталог назначения без имени файла: если файл с таким именем уже есть,
+/// добавляем числовой суффикс (`имя.txt`, `имя-1.txt`, `имя-2.txt`, ...).
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (name.to_string(), String::new()),
+    };
+    let mut n = 0usize;
+    loop {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let candidate = dir.join(format!("{stem}{suffix}{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Скачать один объект как файл в <dest>/<имя файла> (плоско, без вложенности бакета).
 /// Стриминг прямо на диск: объект не буферизуется в памяти.
 /// `total` — размер объекта, `tx` — канал прогресса (скачано, всего).
 fn download_key(
@@ -182,13 +205,12 @@ fn download_key(
     tx: Sender<(u64, u64)>,
 ) -> Result<PathBuf, String> {
     let bucket = conn.bucket()?;
-    let name = conn.bucket_name()?;
-    let path = resolve_dest_dir(dest_dir)?
-        .join(name)
-        .join(key.trim_start_matches('/'));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let name = Path::new(key.trim_start_matches('/'))
+        .file_name()
+        .ok_or_else(|| format!("key: пустой путь {key}"))?;
+    let dest = resolve_dest_dir(dest_dir)?;
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let path = unique_path(&dest, &name.to_string_lossy());
     let file = File::create(&path).map_err(|e| e.to_string())?;
     let writer = CountingWriter {
         inner: file,
@@ -203,10 +225,9 @@ fn download_key(
 }
 
 /// Скачать путь из поля Path: если это файл — как файл, если директория — все
-/// вложенные объекты в zip-архиве <dest>/<bucket>/<имя>.zip.
+/// вложенные объекты в zip-архиве <dest>/<имя>.zip.
 fn download_path(conn: &Conn, dest_dir: &str, tx: Sender<(u64, u64)>) -> Result<PathBuf, String> {
     let bucket = conn.bucket()?;
-    let name = conn.bucket_name()?;
     let key = conn.prefix();
 
     // Файл?
@@ -254,11 +275,9 @@ fn download_path(conn: &Conn, dest_dir: &str, tx: Sender<(u64, u64)>) -> Result<
         ));
     }
 
-    let dest_base = resolve_dest_dir(dest_dir)?.join(name);
-    let zip_path = dest_base.join(format!("{}.zip", conn.archive_stem()?));
-    if let Some(parent) = zip_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let dest = resolve_dest_dir(dest_dir)?;
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let zip_path = unique_path(&dest, &format!("{}.zip", conn.archive_stem()?));
 
     // Прогресс считается по исходным байтам объектов (до упаковки в zip)
     let total: u64 = objects.iter().map(|o| o.size).sum();
@@ -318,6 +337,8 @@ struct Settings {
     secret_key: String,
     path: String,
     dest_dir: String,
+    /// Имя выбранного mc-алиаса (~/.mc/config.json); пусто — ручной ввод.
+    alias: String,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -333,6 +354,67 @@ fn load_settings() -> Settings {
         .unwrap_or_default()
 }
 
+/// Алиас из `~/.mc/config.json` (создаётся командой `mc alias set`).
+#[derive(Clone)]
+struct McAlias {
+    name: String,
+    url: String,
+    access_key: String,
+    secret_key: String,
+}
+
+#[derive(serde::Deserialize)]
+struct McConfig {
+    #[serde(default)]
+    aliases: std::collections::HashMap<String, McAliasDef>,
+}
+
+#[derive(serde::Deserialize)]
+struct McAliasDef {
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "accessKey", default)]
+    access_key: String,
+    #[serde(rename = "secretKey", default)]
+    secret_key: String,
+}
+
+/// Читает `~/.mc/config.json` и возвращает готовые подключения (алиасы mc),
+/// отсортированные по имени. Пустой список, если файла нет или он не читается —
+/// тогда UI остаётся в режиме ручного ввода.
+fn load_mc_aliases() -> Vec<McAlias> {
+    let Some(home) = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(PathBuf::from)
+    else {
+        return Vec::new();
+    };
+    let Ok(json) = std::fs::read_to_string(home.join(".mc/config.json")) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_str::<McConfig>(&json) else {
+        return Vec::new();
+    };
+    let mut aliases: Vec<McAlias> = config
+        .aliases
+        .into_iter()
+        .filter(|(_, a)| {
+            !a.url.trim().is_empty()
+                && !a.access_key.trim().is_empty()
+                && !a.secret_key.trim().is_empty()
+        })
+        .map(|(name, a)| McAlias {
+            name,
+            url: a.url,
+            access_key: a.access_key,
+            secret_key: a.secret_key,
+        })
+        .collect();
+    aliases.sort_by(|a, b| a.name.cmp(&b.name));
+    aliases
+}
+
 struct EzDownloadView {
     endpoint: Entity<InputState>,
     access_key: Entity<InputState>,
@@ -343,56 +425,134 @@ struct EzDownloadView {
     busy: bool,
     /// Прогресс активной загрузки: (скачано байт, всего байт)
     progress: Option<(u64, u64)>,
+    /// Алиасы из ~/.mc/config.json (пусто — только ручной ввод)
+    aliases: Vec<McAlias>,
+    /// Индекс выбранного алиаса; usize::MAX — ручной ввод
+    alias_ix: usize,
+    /// Индекс, уже применённый к полям endpoint/access_key/secret_key
+    applied_ix: usize,
+    /// Значения ручного ввода, сохраняемые при переходе на алиас
+    manual_cache: (String, String, String),
 }
 
 impl EzDownloadView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = load_settings();
+        let aliases = load_mc_aliases();
+        let alias_ix = aliases
+            .iter()
+            .position(|a| a.name == settings.alias)
+            .unwrap_or(usize::MAX);
+        let manual_cache = (
+            settings.endpoint.clone(),
+            settings.access_key.clone(),
+            settings.secret_key.clone(),
+        );
+        // При выбранном алиасе поля показывают его значения, иначе — ручные
+        let (endpoint, access_key, secret_key) = match aliases.get(alias_ix) {
+            Some(a) => (a.url.clone(), a.access_key.clone(), a.secret_key.clone()),
+            None => (settings.endpoint, settings.access_key, settings.secret_key),
+        };
         Self {
             endpoint: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("http://localhost:9000")
-                    .default_value(settings.endpoint.clone())
+                    .default_value(endpoint)
             }),
             access_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("access key")
                     .masked(true)
-                    .default_value(settings.access_key.clone())
+                    .default_value(access_key)
             }),
             secret_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("secret key")
                     .masked(true)
-                    .default_value(settings.secret_key.clone())
+                    .default_value(secret_key)
             }),
             path: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("bucket/файл или bucket/папка")
-                    .default_value(settings.path.clone())
+                    .default_value(settings.path)
             }),
             dest_dir: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("каталог (пусто = ~/Downloads)")
-                    .default_value(settings.dest_dir.clone())
+                    .default_value(settings.dest_dir)
             }),
             status: "Заполните параметры и нажмите «Скачать»".into(),
             busy: false,
             progress: None,
+            aliases,
+            alias_ix,
+            applied_ix: alias_ix,
+            manual_cache,
         }
     }
 
+    /// Ручной ввод (редактируемые поля) или выбранный алиас (поля заблокированы).
+    fn manual_mode(&self) -> bool {
+        self.alias_ix == usize::MAX
+    }
+
+    /// Переносит выбранное подключение в поля endpoint/access_key/secret_key.
+    /// Вызывается из render при смене alias_ix (обработчик клика по меню не имеет Window).
+    fn apply_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applied_ix == self.alias_ix {
+            return;
+        }
+        // При уходе из ручного ввода запоминаем введённые вручную значения
+        if self.applied_ix == usize::MAX && !self.manual_mode() {
+            self.manual_cache = (
+                self.endpoint.read(cx).value().to_string(),
+                self.access_key.read(cx).value().to_string(),
+                self.secret_key.read(cx).value().to_string(),
+            );
+        }
+        let (endpoint, access_key, secret_key) = match self.aliases.get(self.alias_ix) {
+            Some(a) => (a.url.clone(), a.access_key.clone(), a.secret_key.clone()),
+            None => (
+                self.manual_cache.0.clone(),
+                self.manual_cache.1.clone(),
+                self.manual_cache.2.clone(),
+            ),
+        };
+        self.endpoint
+            .update(cx, |input, cx| input.set_value(endpoint, window, cx));
+        self.access_key
+            .update(cx, |input, cx| input.set_value(access_key, window, cx));
+        self.secret_key
+            .update(cx, |input, cx| input.set_value(secret_key, window, cx));
+        self.applied_ix = self.alias_ix;
+    }
+
     /// Сохраняет текущие значения полей в settings.json (тихо, ошибки игнорируем).
+    /// Креды сохраняются только для ручного ввода; для алиаса — только его имя.
     fn save_settings(&self, cx: &App) {
         let Some(path) = settings_path() else {
             return;
         };
+        let (endpoint, access_key, secret_key) = if self.manual_mode() {
+            (
+                self.endpoint.read(cx).value().to_string(),
+                self.access_key.read(cx).value().to_string(),
+                self.secret_key.read(cx).value().to_string(),
+            )
+        } else {
+            self.manual_cache.clone()
+        };
         let settings = Settings {
-            endpoint: self.endpoint.read(cx).value().to_string(),
-            access_key: self.access_key.read(cx).value().to_string(),
-            secret_key: self.secret_key.read(cx).value().to_string(),
+            endpoint,
+            access_key,
+            secret_key,
             path: self.path.read(cx).value().to_string(),
             dest_dir: self.dest_dir.read(cx).value().to_string(),
+            alias: self
+                .aliases
+                .get(self.alias_ix)
+                .map(|a| a.name.clone())
+                .unwrap_or_default(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&settings) {
             if let Some(parent) = path.parent() {
@@ -404,9 +564,13 @@ impl EzDownloadView {
 }
 
 impl Render for EzDownloadView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy;
+        let manual = self.manual_mode();
 
+        // Смена подключения из меню применяется к полям здесь: обработчик клика
+        // по пункту popup-меню не имеет доступа к Window (нужен для set_value).
+        self.apply_selection(window, cx);
         // Обзор: нативный диалог выбора каталога, результат в поле «Сохранить в»
         let browse_button =
             Button::new("browse")
@@ -483,6 +647,57 @@ impl Render for EzDownloadView {
                 .detach();
             }));
 
+        // Выбор готового подключения из ~/.mc/config.json (алиасы mc)
+        let select_button = if self.aliases.is_empty() {
+            None
+        } else {
+            let names: Vec<SharedString> =
+                self.aliases.iter().map(|a| a.name.clone().into()).collect();
+            let selected = self.alias_ix;
+            let weak = cx.entity().downgrade();
+            Some(
+                Button::new("alias-select")
+                    .label(if manual {
+                        "Ручной ввод".to_string()
+                    } else {
+                        self.aliases[selected].name.clone()
+                    })
+                    .outline()
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu.scrollable(true);
+                        for (ix, name) in names.iter().enumerate() {
+                            let weak = weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(name.clone())
+                                    .checked(ix == selected)
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(view) = weak.upgrade() {
+                                            view.update(cx, |view, cx| {
+                                                view.alias_ix = ix;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            );
+                        }
+                        let weak = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new("Ручной ввод")
+                                .checked(selected == usize::MAX)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(view) = weak.upgrade() {
+                                        view.update(cx, |view, cx| {
+                                            view.alias_ix = usize::MAX;
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                    }),
+            )
+        };
+
         v_flex()
             .size_full()
             .child(TitleBar::new().child(Label::new("ezdownload")))
@@ -492,21 +707,40 @@ impl Render for EzDownloadView {
                     .min_h_0()
                     .gap_3()
                     .p_4()
+                    .when_some(select_button, |el, btn| {
+                        el.child(
+                            h_flex()
+                                .gap_2()
+                                .w_full()
+                                .child(Label::new("Подключение"))
+                                .child(btn),
+                        )
+                    })
                     .child(
                         h_flex()
                             .gap_2()
                             .w_full()
                             .child(Label::new("Endpoint"))
-                            .child(Input::new(&self.endpoint).flex_1()),
+                            .child(Input::new(&self.endpoint).disabled(!manual).flex_1()),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .w_full()
                             .child(Label::new("Access key"))
-                            .child(Input::new(&self.access_key).mask_toggle().flex_1())
+                            .child(
+                                Input::new(&self.access_key)
+                                    .mask_toggle()
+                                    .disabled(!manual)
+                                    .flex_1(),
+                            )
                             .child(Label::new("Secret key"))
-                            .child(Input::new(&self.secret_key).mask_toggle().flex_1()),
+                            .child(
+                                Input::new(&self.secret_key)
+                                    .mask_toggle()
+                                    .disabled(!manual)
+                                    .flex_1(),
+                            ),
                     )
                     .child(
                         h_flex()
